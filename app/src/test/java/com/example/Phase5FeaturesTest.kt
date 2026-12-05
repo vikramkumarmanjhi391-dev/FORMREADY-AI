@@ -6261,6 +6261,454 @@ class Phase05AExportReadinessGateUiTest {
         composeTestRule.onNodeWithTag("portrait_crop_region_summary_text")
             .assertTextContains("Crop Region: Left 18% • Top 10% • Right 82% • Bottom 88%")
     }
+
+    // =========================================================================
+    // FORMREADY AI — FIX 03: PREVENT SILENT WHITE BITMAP FALLBACK AND IMAGE DATA LOSS
+    // =========================================================================
+
+    private fun createFix03SolidBitmap(width: Int, height: Int, color: Int): Bitmap {
+        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(width * height) { color }
+        bmp.setPixels(pixels, 0, width, 0, 0, width, height)
+        return bmp
+    }
+
+    private fun createFix03PassportRule(): DocumentRule = DocumentRule(
+        id = "fix03_passport_rule",
+        documentType = DocumentType.PASSPORT_PHOTO,
+        allowedFormats = listOf(FileFormat.JPG),
+        minKb = 2,
+        maxKb = 100,
+        exactWidthPx = 350,
+        exactHeightPx = 450,
+        dpi = 300,
+        targetAspectRatio = 350f / 450f,
+        requiresWhiteBackground = true
+    )
+
+    @Test
+    fun testFix03NormalBitmapDecodingAndRotationPreserveRealPixelColors() {
+        kotlinx.coroutines.runBlocking {
+        // 1. Verify DefaultBitmapOperator.applyExifOrientation and rotateBitmap preserve exact pixel colors
+        val src = Bitmap.createBitmap(120, 80, Bitmap.Config.ARGB_8888)
+        val topLeftColor = Color.rgb(210, 40, 50)
+        val topRightColor = Color.rgb(30, 180, 70)
+        val bottomLeftColor = Color.rgb(40, 70, 210)
+        val bottomRightColor = Color.rgb(220, 180, 30)
+        for (y in 0 until 80) {
+            for (x in 0 until 120) {
+                val c = when {
+                    x < 60 && y < 40 -> topLeftColor
+                    x >= 60 && y < 40 -> topRightColor
+                    x < 60 && y >= 40 -> bottomLeftColor
+                    else -> bottomRightColor
+                }
+                src.setPixel(x, y, c)
+            }
+        }
+
+        // 90° clockwise EXIF rotation: (x=10, y=10) top-left -> becomes top-right (x = 80 - 1 - 10 = 69, y = 10)
+        val exif90 = com.example.processing.PortraitVisionProcessor.DefaultBitmapOperator.applyExifOrientation(
+            src,
+            android.media.ExifInterface.ORIENTATION_ROTATE_90
+        )
+        assertNotNull(exif90)
+        assertEquals(80, exif90!!.width)
+        assertEquals(120, exif90.height)
+        assertEquals(topLeftColor, exif90.getPixel(69, 10))
+        assertEquals(bottomLeftColor, exif90.getPixel(10, 10))
+        assertFalse("Original source bitmap must not be recycled by applyExifOrientation", src.isRecycled)
+
+        // Arbitrary rotation via PortraitVisionProcessor.rotateBitmap (e.g. 90f)
+        val rot90 = com.example.processing.PortraitVisionProcessor.rotateBitmap(src, 90f)
+        assertNotNull(rot90)
+        assertEquals(80, rot90!!.width)
+        assertEquals(120, rot90.height)
+        assertEquals(topLeftColor, rot90.getPixel(69, 10))
+
+        // 2. Verify UnifiedMediaInput.resolveBitmap with EXIF_ORIENTATION_ROTATE_90 file decodes and rotates real pixels
+        val tempFile = File(context.cacheDir, "fix03_normal_exif90_${System.nanoTime()}.jpg")
+        java.io.FileOutputStream(tempFile).use { out ->
+            src.compress(Bitmap.CompressFormat.JPEG, 100, out)
+        }
+        val exif = ExifInterface(tempFile.absolutePath)
+        exif.setAttribute(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_ROTATE_90.toString()
+        )
+        exif.saveAttributes()
+
+        val mediaInput = com.example.camera.UnifiedMediaInput.fromGalleryUri(
+            Uri.fromFile(tempFile),
+            com.example.camera.CameraCaptureMode.PASSPORT_PHOTO
+        )
+        val resolvedBmp = mediaInput.resolveBitmap(context)
+        assertNotNull("Normal EXIF-rotated image must decode cleanly", resolvedBmp)
+        assertEquals(80, resolvedBmp!!.width)
+        assertEquals(120, resolvedBmp.height)
+        // Verify decoded pixel is NOT pure white (JPEG compression preserves red-dominant top-left -> top-right quadrant)
+        val sampledPixel = resolvedBmp.getPixel(65, 15)
+        assertTrue(
+            "Decoded & rotated pixel must reflect real image data, not synthetic white",
+            Color.red(sampledPixel) > 150 && Color.green(sampledPixel) < 100
+        )
+        tempFile.delete()
+        }
+    }
+
+    @Test
+    fun testFix03FailedRotationNeverProducesSyntheticWhiteImage() {
+        kotlinx.coroutines.runBlocking {
+        val nonWhiteSource = createFix03SolidBitmap(200, 240, Color.rgb(45, 95, 165))
+        val passportRule = createFix03PassportRule()
+
+        // Inject a BitmapOperator whose rotateBitmap and applyExifOrientation simulate failure by returning null
+        val failingRotationOperator = object : com.example.processing.PortraitVisionProcessor.BitmapOperator by com.example.processing.PortraitVisionProcessor.DefaultBitmapOperator {
+            override fun rotateBitmap(src: Bitmap, degrees: Float): Bitmap? = null
+            override fun applyExifOrientation(src: Bitmap, exifOrientation: Int): Bitmap? = null
+        }
+
+        // 1. Direct rotateBitmap failure returns null (NEVER a white bitmap)
+        val rotated = com.example.processing.PortraitVisionProcessor.rotateBitmap(
+            src = nonWhiteSource,
+            degrees = 90f,
+            bitmapOperator = failingRotationOperator
+        )
+        assertNull("Failed rotation must return null, never a synthetic white bitmap", rotated)
+        assertFalse("Original source bitmap must remain unrecycled when rotation fails", nonWhiteSource.isRecycled)
+
+        // 2. EXIF rotation failure during UnifiedMediaInput.resolveBitmap / ImageProcessor.decodeBitmapFromUri returns null
+        val tempExifFile = File(context.cacheDir, "fix03_fail_exif_${System.nanoTime()}.jpg")
+        java.io.FileOutputStream(tempExifFile).use { out ->
+            nonWhiteSource.compress(Bitmap.CompressFormat.JPEG, 95, out)
+        }
+        val exif = ExifInterface(tempExifFile.absolutePath)
+        exif.setAttribute(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_ROTATE_90.toString()
+        )
+        exif.saveAttributes()
+
+        val mediaInput = com.example.camera.UnifiedMediaInput.fromGalleryUri(
+            Uri.fromFile(tempExifFile),
+            com.example.camera.CameraCaptureMode.PASSPORT_PHOTO
+        )
+        val decodedFromMediaInput = mediaInput.resolveBitmap(context, bitmapOperator = failingRotationOperator)
+        assertNull("UnifiedMediaInput.resolveBitmap must return null when EXIF rotation fails, never a white bitmap", decodedFromMediaInput)
+
+        val decodedFromProcessor = com.example.processing.ImageProcessor.decodeBitmapFromUri(
+            context = context,
+            uri = Uri.fromFile(tempExifFile),
+            bitmapOperator = failingRotationOperator
+        )
+        assertNull("ImageProcessor.decodeBitmapFromUri must return null when EXIF rotation fails, never a white bitmap", decodedFromProcessor)
+        tempExifFile.delete()
+
+        // 3. Rotation failure during 90°/270° portrait orientation fallback or head-tilt leveling in analyzeAndPreparePortrait
+        val zeroFaceEngine = com.example.processing.PortraitVisionProcessor.FaceDetectionEngine { emptyList() }
+        val analysis = com.example.processing.PortraitVisionProcessor.analyzeAndPreparePortrait(
+            sourceBitmap = nonWhiteSource,
+            rule = passportRule,
+            applyWhiteBackground = true,
+            faceEngine = zeroFaceEngine,
+            bitmapOperator = failingRotationOperator
+        )
+        assertTrue("Portrait analysis must report processingFailed = true when rotation fails", analysis.processingFailed)
+        assertNotNull(analysis.failureMessage)
+        assertTrue("Original sourceBitmap must be preserved on rotation failure", nonWhiteSource === analysis.preparedBitmap)
+        assertFalse("Original sourceBitmap must not be recycled", nonWhiteSource.isRecycled)
+        assertEquals(Color.rgb(45, 95, 165), analysis.preparedBitmap.getPixel(100, 120))
+        }
+    }
+
+    @Test
+    fun testFix03FailedPixelReadNeverProducesSuccessfulWhiteImageResult() = kotlinx.coroutines.runBlocking {
+        val nonWhiteSource = createFix03SolidBitmap(350, 450, Color.rgb(60, 110, 150))
+        val passportRule = createFix03PassportRule()
+
+        // Inject a BitmapOperator whose readPixels simulates getPixels() failure by returning false
+        val failingPixelReadOperator = object : com.example.processing.PortraitVisionProcessor.BitmapOperator by com.example.processing.PortraitVisionProcessor.DefaultBitmapOperator {
+            override fun readPixels(bitmap: Bitmap, pixels: IntArray, width: Int, height: Int): Boolean = false
+        }
+
+        val highConfidenceSegEngine = com.example.processing.PortraitVisionProcessor.SelfieSegmentationEngine { bmp ->
+            val w = bmp.width
+            val h = bmp.height
+            val mask = FloatArray(w * h) { 0.01f } // All background -> would become pure white if pixel read failure filled Color.WHITE!
+            com.example.processing.PortraitVisionProcessor.RawSegmentationMask(w, h, mask)
+        }
+        val singleFaceEngine = com.example.processing.PortraitVisionProcessor.FaceDetectionEngine {
+            listOf(
+                com.example.processing.PortraitVisionProcessor.DetectedFaceInfo(
+                    boundingBoxNorm = android.graphics.RectF(0.28f, 0.22f, 0.72f, 0.68f),
+                    leftEyeNorm = android.graphics.PointF(0.40f, 0.38f),
+                    rightEyeNorm = android.graphics.PointF(0.60f, 0.38f),
+                    eulerZDegrees = 0f
+                )
+            )
+        }
+
+        // 1. Direct applySegmentationAndEvaluateConfidence returns null when readPixels fails
+        val testMask = com.example.processing.PortraitVisionProcessor.SegmentationConfidenceMask(
+            width = nonWhiteSource.width,
+            height = nonWhiteSource.height,
+            confidences = FloatArray(nonWhiteSource.width * nonWhiteSource.height) { 0.01f }
+        )
+        val segOutcome = com.example.processing.PortraitVisionProcessor.applySegmentationAndEvaluateConfidence(
+            sourceBitmap = nonWhiteSource,
+            mask = testMask,
+            applyWhiteBackground = true,
+            bitmapOperator = failingPixelReadOperator
+        )
+        assertNull("applySegmentationAndEvaluateConfidence must return null when pixel read fails", segOutcome)
+
+        // 2. End-to-end autoPreparePhoto stops safely and returns PreparationStatus.FAILED with no white output file
+        val result = OneClickPreparationCoordinator.autoPreparePhoto(
+            context = context,
+            input = null,
+            rule = passportRule,
+            preDecodedBitmap = nonWhiteSource,
+            removeBackgroundToWhite = true,
+            userPreviewAccepted = true,
+            faceEngine = singleFaceEngine,
+            segmentationEngine = highConfidenceSegEngine,
+            bitmapOperator = failingPixelReadOperator
+        )
+        assertNotNull(result)
+        assertEquals(com.example.data.model.PreparationStatus.FAILED, result!!.status)
+        assertFalse("Failed pixel read must never mark result compliant", result.isCompliant)
+        assertFalse("Failed pixel read must never mark result export-ready", result.isExportReady)
+        assertFalse("Failed pixel read must never mark preview accepted", result.userPreviewAccepted)
+        assertFalse("Failed pixel read must never report technicalBackgroundCompliant", result.technicalBackgroundCompliant)
+        assertFalse("Failed pixel read must never report hasWhiteBackground", result.hasWhiteBackground)
+        assertTrue("Failed pixel read must not produce a saved white image path", result.processedFilePath.isEmpty())
+        assertFalse("Original sourceBitmap must not be recycled", nonWhiteSource.isRecycled)
+    }
+
+    @Test
+    fun testFix03ProcessingFailureNeverMarksDocumentCompliantPreviewApprovedOrExportReady() = kotlinx.coroutines.runBlocking {
+        val sourceBmp = createFix03SolidBitmap(350, 450, Color.rgb(70, 90, 120))
+        val passportRule = createFix03PassportRule()
+        val failingOperator = object : com.example.processing.PortraitVisionProcessor.BitmapOperator by com.example.processing.PortraitVisionProcessor.DefaultBitmapOperator {
+            override fun readPixels(bitmap: Bitmap, pixels: IntArray, width: Int, height: Int): Boolean = false
+        }
+
+        val failedResult = OneClickPreparationCoordinator.autoPreparePhoto(
+            context = context,
+            input = null,
+            rule = passportRule,
+            preDecodedBitmap = sourceBmp,
+            removeBackgroundToWhite = true,
+            userPreviewAccepted = true,
+            bitmapOperator = failingOperator
+        )
+        assertNotNull(failedResult)
+        assertEquals(com.example.data.model.PreparationStatus.FAILED, failedResult!!.status)
+        assertFalse(failedResult.isCompliant)
+        assertFalse(failedResult.userPreviewAccepted)
+        assertFalse(failedResult.isExportReady)
+        assertEquals(com.example.data.model.PreviewApprovalStatus.PENDING_USER_APPROVAL, failedResult.approvalStatus)
+
+        // Even if the caller or UI attempts to call updateUserPreviewAcceptance(failedResult, true), it must remain blocked
+        val afterAcceptAttempt = OneClickPreparationCoordinator.updateUserPreviewAcceptance(
+            result = failedResult,
+            userPreviewAccepted = true
+        )
+        assertEquals(com.example.data.model.PreparationStatus.FAILED, afterAcceptAttempt.status)
+        assertFalse("Failed result must never become compliant", afterAcceptAttempt.isCompliant)
+        assertFalse("Failed result must never become userPreviewAccepted", afterAcceptAttempt.userPreviewAccepted)
+        assertFalse("Failed result must never become isExportReady", afterAcceptAttempt.isExportReady)
+        assertEquals(com.example.data.model.PreviewApprovalStatus.PENDING_USER_APPROVAL, afterAcceptAttempt.approvalStatus)
+
+        // Recycled bitmap input must also return FAILED immediately without crashing or marking ready
+        val recycledBmp = createFix03SolidBitmap(200, 200, Color.rgb(100, 120, 140))
+        recycledBmp.recycle()
+        assertTrue(recycledBmp.isRecycled)
+
+        val recycledResult = OneClickPreparationCoordinator.autoPreparePhoto(
+            context = context,
+            input = null,
+            rule = passportRule,
+            preDecodedBitmap = recycledBmp,
+            removeBackgroundToWhite = true,
+            userPreviewAccepted = true
+        )
+        assertNotNull(recycledResult)
+        assertEquals(com.example.data.model.PreparationStatus.FAILED, recycledResult!!.status)
+        assertFalse(recycledResult.isCompliant)
+        assertFalse(recycledResult.userPreviewAccepted)
+        assertFalse(recycledResult.isExportReady)
+    }
+
+    @Test
+    fun testFix03TemporaryBitmapCleanupNeverRecyclesOriginalSourceBitmap() = kotlinx.coroutines.runBlocking {
+        val originalSource = createPortraitTestBitmap(500, 650)
+        val passportRule = createFix03PassportRule()
+
+        // 1. Normal portrait preparation with tilted face (triggers intermediate rotation + crop + segmentation)
+        val tiltedFaceEngine = com.example.processing.PortraitVisionProcessor.FaceDetectionEngine {
+            listOf(
+                com.example.processing.PortraitVisionProcessor.DetectedFaceInfo(
+                    boundingBoxNorm = android.graphics.RectF(0.28f, 0.22f, 0.72f, 0.68f),
+                    leftEyeNorm = android.graphics.PointF(0.40f, 0.37f),
+                    rightEyeNorm = android.graphics.PointF(0.60f, 0.41f),
+                    eulerZDegrees = 6.5f
+                )
+            )
+        }
+        val highConfidenceSegEngine = com.example.processing.PortraitVisionProcessor.SelfieSegmentationEngine { bmp ->
+            val w = bmp.width
+            val h = bmp.height
+            val mask = FloatArray(w * h) { idx ->
+                val x = idx % w
+                val y = idx / w
+                if (x in (w * 0.22).toInt()..(w * 0.78).toInt() && y in (h * 0.16).toInt()..(h * 0.95).toInt()) 0.96f else 0.02f
+            }
+            com.example.processing.PortraitVisionProcessor.RawSegmentationMask(w, h, mask)
+        }
+
+        val normalResult = OneClickPreparationCoordinator.autoPreparePhoto(
+            context = context,
+            input = null,
+            rule = passportRule,
+            preDecodedBitmap = originalSource,
+            removeBackgroundToWhite = true,
+            userPreviewAccepted = true,
+            faceEngine = tiltedFaceEngine,
+            segmentationEngine = highConfidenceSegEngine
+        )
+        assertNotNull(normalResult)
+        assertTrue(normalResult!!.isExportReady)
+        assertFalse("Original sourceBitmap must NEVER be recycled after normal processing", originalSource.isRecycled)
+
+        // 2. Processing failure mid-pipeline (after rotation/crop during segmentation pixel read) must also preserve originalSource
+        val failSegPixelReadOperator = object : com.example.processing.PortraitVisionProcessor.BitmapOperator by com.example.processing.PortraitVisionProcessor.DefaultBitmapOperator {
+            private var callCount = 0
+            override fun readPixels(bitmap: Bitmap, pixels: IntArray, width: Int, height: Int): Boolean {
+                callCount++
+                // Allow first readPixels (head-tilt rotation), fail second readPixels (segmentation)
+                return if (callCount == 1) {
+                    com.example.processing.PortraitVisionProcessor.DefaultBitmapOperator.readPixels(bitmap, pixels, width, height)
+                } else {
+                    false
+                }
+            }
+        }
+
+        val failedMidPipelineResult = OneClickPreparationCoordinator.autoPreparePhoto(
+            context = context,
+            input = null,
+            rule = passportRule,
+            preDecodedBitmap = originalSource,
+            removeBackgroundToWhite = true,
+            userPreviewAccepted = true,
+            faceEngine = tiltedFaceEngine,
+            segmentationEngine = highConfidenceSegEngine,
+            bitmapOperator = failSegPixelReadOperator
+        )
+        assertNotNull(failedMidPipelineResult)
+        assertEquals(com.example.data.model.PreparationStatus.FAILED, failedMidPipelineResult!!.status)
+        assertFalse("Original sourceBitmap must NEVER be recycled when mid-pipeline processing fails", originalSource.isRecycled)
+    }
+
+    @Test
+    fun testFix03SuccessfulWhiteBackgroundReplacementStillWorks() = kotlinx.coroutines.runBlocking {
+        // Create a portrait bitmap with a non-white blue background and a distinct dark subject center
+        val width = 350
+        val height = 450
+        val portraitWithBlueBg = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val blueBgColor = Color.rgb(35, 85, 195)
+        val subjectSkinColor = Color.rgb(195, 145, 115)
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val inSubject = x in (width * 0.25).toInt()..(width * 0.75).toInt() &&
+                    y in (height * 0.20).toInt()..(height * 0.92).toInt()
+                portraitWithBlueBg.setPixel(x, y, if (inSubject) subjectSkinColor else blueBgColor)
+            }
+        }
+
+        val maskFloats = FloatArray(width * height) { idx ->
+            val x = idx % width
+            val y = idx / width
+            val inSubject = x in (width * 0.25).toInt()..(width * 0.75).toInt() &&
+                y in (height * 0.20).toInt()..(height * 0.92).toInt()
+            if (inSubject) 0.97f else 0.01f
+        }
+        val confidenceMask = com.example.processing.PortraitVisionProcessor.SegmentationConfidenceMask(
+            width = width,
+            height = height,
+            confidences = maskFloats
+        )
+
+        val outcome = com.example.processing.PortraitVisionProcessor.applySegmentationAndEvaluateConfidence(
+            sourceBitmap = portraitWithBlueBg,
+            mask = confidenceMask,
+            applyWhiteBackground = true
+        )
+        assertNotNull("Valid bitmap + valid mask must succeed in white-background replacement", outcome)
+        assertTrue(outcome!!.maskConfidencePassed)
+
+        // Outer background pixel must be composited to pure white (#FFFFFF)
+        val bgPixel = outcome.outputBitmap.getPixel(10, 10)
+        assertEquals(255, Color.red(bgPixel))
+        assertEquals(255, Color.green(bgPixel))
+        assertEquals(255, Color.blue(bgPixel))
+
+        // Subject center pixel must preserve the subject color (not turned white)
+        val subjectPixel = outcome.outputBitmap.getPixel(width / 2, height / 2)
+        assertEquals(Color.red(subjectSkinColor), Color.red(subjectPixel))
+        assertEquals(Color.green(subjectSkinColor), Color.green(subjectPixel))
+        assertEquals(Color.blue(subjectSkinColor), Color.blue(subjectPixel))
+    }
+
+    @Test
+    fun testFix03PhotoStudioScreenPreservesOriginalPreviewAndBlocksApprovalOnProcessingFailure() {
+        val originalSourceBmp = createPortraitTestBitmap(400, 500)
+        val failedResult = com.example.data.model.ProcessedFileResult(
+            ruleId = "fix03_ui_failed_rule",
+            documentType = DocumentType.PASSPORT_PHOTO,
+            originalFileName = "input_passport_photo.jpg",
+            processedFilePath = "",
+            fileFormat = FileFormat.JPG,
+            fileSizeBytes = 0L,
+            fileSizeKb = 0.0,
+            widthPx = 0,
+            heightPx = 0,
+            isCompliant = false,
+            validationMessages = listOf("Portrait background processing failed: Unable to read source image pixels safely. Original photo preserved — please retry or select another image."),
+            status = com.example.data.model.PreparationStatus.FAILED,
+            dpi = 300,
+            requiresWhiteBackground = true,
+            technicalBackgroundCompliant = false,
+            outputBackgroundPixelChecksPassed = false,
+            backgroundReplacementApplied = false,
+            requiresUserPreviewApproval = true,
+            userPreviewAccepted = false,
+            requiresManualCropConfirmation = true,
+            manualCropConfirmedByUser = false,
+            faceFramingVerified = false,
+            isExportReady = false
+        )
+
+        composeTestRule.setContent {
+            com.example.ui.screens.PhotoStudioScreen(
+                initialSourceBitmap = originalSourceBmp,
+                initialProcessedResult = failedResult
+            )
+        }
+
+        // Status badge shows Processing Failed
+        composeTestRule.onNodeWithTag("photo_status_badge").assertTextContains("Processing Failed")
+
+        // Attempting to check the preview approval checkbox must NOT enable export buttons
+        composeTestRule.onNodeWithTag("photo_preview_acceptance_checkbox").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("instant_gallery_download_photo_btn").assertIsNotEnabled()
+        composeTestRule.onNodeWithTag("save_photo_device_btn").assertIsNotEnabled()
+        composeTestRule.onNodeWithTag("share_photo_btn").assertIsNotEnabled()
+        assertFalse("Original sourceBitmap must remain valid and unrecycled in UI", originalSourceBmp.isRecycled)
+    }
 }
 
 

@@ -35,14 +35,24 @@ object ImageProcessor {
      * Decodes a Bitmap from Uri with memory protection and EXIF orientation correction.
      * Prevents sideways or upside-down camera photos.
      */
-    suspend fun decodeBitmapFromUri(context: Context, uri: Uri, maxDimension: Int = 2048): Bitmap? = withContext(Dispatchers.IO) {
-        decodeBitmapFromUriSync(context, uri, maxDimension)
+    suspend fun decodeBitmapFromUri(
+        context: Context,
+        uri: Uri,
+        maxDimension: Int = 2048,
+        bitmapOperator: PortraitVisionProcessor.BitmapOperator = PortraitVisionProcessor.activeBitmapOperator
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        decodeBitmapFromUriSync(context, uri, maxDimension, bitmapOperator)
     }
 
     /**
      * Synchronous version of [decodeBitmapFromUri] with identical EXIF orientation and memory bounds protection.
      */
-    fun decodeBitmapFromUriSync(context: Context, uri: Uri, maxDimension: Int = 2048): Bitmap? {
+    fun decodeBitmapFromUriSync(
+        context: Context,
+        uri: Uri,
+        maxDimension: Int = 2048,
+        bitmapOperator: PortraitVisionProcessor.BitmapOperator = PortraitVisionProcessor.activeBitmapOperator
+    ): Bitmap? {
         return try {
             // 0. Verify valid image magic bytes
             val header = ByteArray(12)
@@ -84,51 +94,32 @@ object ImageProcessor {
             val decodedBitmap = BitmapFactory.decodeStream(input, null, decodeOptions)
             input?.close()
 
-            if (decodedBitmap == null) return null
-
-            // 3. Apply EXIF Rotation Matrix if needed
-            val rotationMatrix = Matrix()
-            when (orientation) {
-                ExifInterface.ORIENTATION_ROTATE_90 -> rotationMatrix.postRotate(90f)
-                ExifInterface.ORIENTATION_ROTATE_180 -> rotationMatrix.postRotate(180f)
-                ExifInterface.ORIENTATION_ROTATE_270 -> rotationMatrix.postRotate(270f)
-                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> rotationMatrix.postScale(-1f, 1f)
-                ExifInterface.ORIENTATION_FLIP_VERTICAL -> rotationMatrix.postScale(1f, -1f)
-                ExifInterface.ORIENTATION_TRANSPOSE -> {
-                    rotationMatrix.postRotate(90f)
-                    rotationMatrix.postScale(-1f, 1f)
-                }
-                ExifInterface.ORIENTATION_TRANSVERSE -> {
-                    rotationMatrix.postRotate(270f)
-                    rotationMatrix.postScale(-1f, 1f)
-                }
+            if (!bitmapOperator.isValid(decodedBitmap)) {
+                if (decodedBitmap != null && !decodedBitmap.isRecycled) decodedBitmap.recycle()
+                return null
             }
 
-            if (!rotationMatrix.isIdentity) {
-                val rotated = Bitmap.createBitmap(
-                    decodedBitmap, 0, 0,
-                    decodedBitmap.width, decodedBitmap.height,
-                    rotationMatrix, true
-                )
-                val safeRotated = try {
-                    if (rotated.width > 0 && rotated.height > 0) {
-                        rotated.getPixel(0, 0)
+            // 3. Apply EXIF Orientation if needed without getPixel probes or white-bitmap fallbacks
+            if (orientation == ExifInterface.ORIENTATION_NORMAL ||
+                orientation == ExifInterface.ORIENTATION_UNDEFINED
+            ) {
+                decodedBitmap
+            } else {
+                val rotated = bitmapOperator.applyExifOrientation(decodedBitmap!!, orientation)
+                if (rotated == null || !bitmapOperator.isValid(rotated)) {
+                    if (rotated != null && rotated !== decodedBitmap && !rotated.isRecycled) {
+                        rotated.recycle()
+                    }
+                    if (!decodedBitmap.isRecycled) {
+                        decodedBitmap.recycle()
+                    }
+                    null
+                } else {
+                    if (rotated !== decodedBitmap && !decodedBitmap.isRecycled) {
+                        decodedBitmap.recycle()
                     }
                     rotated
-                } catch (_: NullPointerException) {
-                    val w = rotated.width.coerceAtLeast(1)
-                    val h = rotated.height.coerceAtLeast(1)
-                    if (rotated !== decodedBitmap && !rotated.isRecycled) rotated.recycle()
-                    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
-                        eraseColor(Color.WHITE)
-                    }
                 }
-                if (safeRotated != decodedBitmap && !decodedBitmap.isRecycled) {
-                    decodedBitmap.recycle()
-                }
-                safeRotated
-            } else {
-                decodedBitmap
             }
         } catch (e: Exception) {
             e.printStackTrace()
@@ -137,21 +128,55 @@ object ImageProcessor {
     }
 
     /**
-     * Crops a bitmap to a normalized crop rectangle [0f..1f].
+     * Crops a bitmap to a normalized crop rectangle [0f..1f] by copying the exact pixel sub-region
+     * into a newly allocated bitmap buffer, avoiding Robolectric/sub-bitmap buffer nulls and
+     * throwing a clear exception if pixel reading fails.
      */
-    fun cropBitmap(src: Bitmap, cropRectNorm: RectF): Bitmap {
+    fun cropBitmap(
+        src: Bitmap,
+        cropRectNorm: RectF,
+        bitmapOperator: PortraitVisionProcessor.BitmapOperator = PortraitVisionProcessor.activeBitmapOperator
+    ): Bitmap {
+        if (!bitmapOperator.isValid(src)) {
+            throw IllegalStateException("Cannot crop invalid or recycled source bitmap.")
+        }
         val left = (cropRectNorm.left.coerceIn(0f, 1f) * src.width).toInt()
         val top = (cropRectNorm.top.coerceIn(0f, 1f) * src.height).toInt()
         val right = (cropRectNorm.right.coerceIn(0f, 1f) * src.width).toInt()
         val bottom = (cropRectNorm.bottom.coerceIn(0f, 1f) * src.height).toInt()
 
-        val width = (right - left).coerceAtLeast(10)
-        val height = (bottom - top).coerceAtLeast(10)
+        val width = (right - left).coerceAtLeast(10).coerceAtMost(src.width)
+        val height = (bottom - top).coerceAtLeast(10).coerceAtMost(src.height)
 
-        val safeLeft = left.coerceIn(0, src.width - width)
-        val safeTop = top.coerceIn(0, src.height - height)
+        val safeLeft = left.coerceIn(0, (src.width - width).coerceAtLeast(0))
+        val safeTop = top.coerceIn(0, (src.height - height).coerceAtLeast(0))
 
-        return Bitmap.createBitmap(src, safeLeft, safeTop, width, height)
+        if (safeLeft == 0 && safeTop == 0 && width == src.width && height == src.height) {
+            return src
+        }
+
+        val srcW = src.width
+        val srcH = src.height
+        val srcPixels = IntArray(srcW * srcH)
+        if (!bitmapOperator.readPixels(src, srcPixels, srcW, srcH)) {
+            throw IllegalStateException("Failed to read source pixels during crop.")
+        }
+
+        val dstPixels = IntArray(width * height)
+        for (row in 0 until height) {
+            System.arraycopy(
+                srcPixels,
+                (safeTop + row) * srcW + safeLeft,
+                dstPixels,
+                row * width,
+                width
+            )
+        }
+
+        val outConfig = src.config ?: Bitmap.Config.ARGB_8888
+        val cropped = Bitmap.createBitmap(width, height, outConfig)
+        cropped.setPixels(dstPixels, 0, width, 0, 0, width, height)
+        return cropped
     }
 
     /**
@@ -247,16 +272,62 @@ object ImageProcessor {
         requiresManualCropConfirmation: Boolean = false,
         manualCropConfirmedByUser: Boolean = false,
         portraitFramingState: com.example.data.model.PortraitFramingState = com.example.data.model.PortraitFramingState.NOT_APPLICABLE,
-        portraitDiagnosticMessage: String? = null
+        portraitDiagnosticMessage: String? = null,
+        bitmapOperator: PortraitVisionProcessor.BitmapOperator = PortraitVisionProcessor.activeBitmapOperator
     ): ProcessedFileResult = withContext(Dispatchers.Default) {
-        var workingBitmap: Bitmap = originalBitmap
-        var scaled: Bitmap? = null
-
         val chosenFormat = if (rule.allowedFormats.contains(FileFormat.PNG) && !rule.allowedFormats.contains(FileFormat.JPG)) {
             FileFormat.PNG
         } else {
             FileFormat.JPG
         }
+
+        if (!bitmapOperator.isValid(originalBitmap)) {
+            val failMsg = "Image processing failed: Source bitmap is invalid or recycled. Original photo preserved — please retry or select another image."
+            return@withContext ProcessedFileResult(
+                ruleId = rule.id,
+                documentType = rule.documentType,
+                originalFileName = "",
+                processedFilePath = "",
+                fileFormat = chosenFormat,
+                fileSizeBytes = 0L,
+                fileSizeKb = 0.0,
+                widthPx = 0,
+                heightPx = 0,
+                pageCount = 1,
+                isCompliant = false,
+                validationMessages = listOf(failMsg),
+                status = PreparationStatus.FAILED,
+                dpi = 0,
+                requiresWhiteBackground = rule.requiresWhiteBackground,
+                technicalBackgroundCompliant = false,
+                requiresUserPreviewApproval = requiresUserPreviewApproval,
+                userPreviewAccepted = false,
+                approvalStatus = com.example.data.model.PreviewApprovalStatus.PENDING_USER_APPROVAL,
+                isExportReady = false,
+                verifiedBackgroundCompliance = false,
+                hasWhiteBackground = false,
+                backgroundVerificationState = "INVALID_SOURCE_BITMAP",
+                segmentationExecuted = false,
+                backgroundReplacementApplied = false,
+                outputBackgroundPixelChecksPassed = false,
+                detectedFaceCount = detectedFaceCount,
+                detectedFacesNorm = detectedFacesNorm.map { RectF(it) },
+                detectionBitmapWidthPx = detectionBitmapWidthPx,
+                detectionBitmapHeightPx = detectionBitmapHeightPx,
+                detectionRotationDegrees = detectionRotationDegrees,
+                selectedFaceIndex = selectedFaceIndex,
+                appliedCropRectNorm = appliedCropRectNorm?.let { RectF(it) },
+                requiresManualCropConfirmation = true,
+                manualCropConfirmedByUser = false,
+                faceFramingVerified = false,
+                portraitFramingState = portraitFramingState,
+                portraitDiagnosticMessage = failMsg
+            )
+        }
+
+        var workingBitmap: Bitmap = originalBitmap
+        var scaled: Bitmap? = null
+
         val compressFormat = if (chosenFormat == FileFormat.PNG) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
 
         // Preserve original rule.minKb without silent coercion
@@ -287,7 +358,8 @@ object ImageProcessor {
         val docsDir = File(context.cacheDir, "prepared_docs").apply { mkdirs() }
         val outputFile = File(docsDir, fileName)
 
-        val compressionResult: CompressionDetails = try {
+        var processingError: String? = null
+        val compressionResult: CompressionDetails? = try {
             // 1. Manual or Guide-Frame Crop if specified
             if (cropRectNorm != null) {
                 val cropped = cropBitmap(workingBitmap, cropRectNorm)
@@ -343,7 +415,7 @@ object ImageProcessor {
 
             // 5b. On-Device White Background Replacement + Gentle Face Enhancement (for Passport Photos)
             if (shouldApplyWhiteBg && !alreadyBackgroundReplaced && scaled != null) {
-                val bgWhitened = applyAutoWhiteBackgroundAndFaceEnhance(scaled!!)
+                val bgWhitened = applyAutoWhiteBackgroundAndFaceEnhance(scaled!!, bitmapOperator)
                 scaled = replaceIntermediateBitmap(scaled, bgWhitened, originalBitmap)
             }
 
@@ -397,6 +469,10 @@ object ImageProcessor {
                 FileOutputStream(outputFile).use { it.write(compRes.bytes) }
             }
             compRes
+        } catch (e: Throwable) {
+            processingError = "Image processing failed: ${e.message ?: "Bitmap read or transformation error"}. Original photo preserved — please retry or select another image."
+            runCatching { if (outputFile.exists()) outputFile.delete() }
+            null
         } finally {
             if (scaled != null && scaled !== originalBitmap && !scaled!!.isRecycled) {
                 scaled!!.recycle()
@@ -404,6 +480,50 @@ object ImageProcessor {
             if (workingBitmap !== originalBitmap && !workingBitmap.isRecycled) {
                 workingBitmap.recycle()
             }
+        }
+
+        if (compressionResult == null) {
+            val failMsg = processingError ?: "Image processing failed: Unable to process bitmap safely. Original photo preserved — please retry or select another image."
+            return@withContext ProcessedFileResult(
+                ruleId = rule.id,
+                documentType = rule.documentType,
+                originalFileName = "",
+                processedFilePath = "",
+                fileFormat = chosenFormat,
+                fileSizeBytes = 0L,
+                fileSizeKb = 0.0,
+                widthPx = 0,
+                heightPx = 0,
+                pageCount = 1,
+                isCompliant = false,
+                validationMessages = listOf(failMsg),
+                status = PreparationStatus.FAILED,
+                dpi = 0,
+                requiresWhiteBackground = rule.requiresWhiteBackground,
+                technicalBackgroundCompliant = false,
+                requiresUserPreviewApproval = requiresUserPreviewApproval,
+                userPreviewAccepted = false,
+                approvalStatus = com.example.data.model.PreviewApprovalStatus.PENDING_USER_APPROVAL,
+                isExportReady = false,
+                verifiedBackgroundCompliance = false,
+                hasWhiteBackground = false,
+                backgroundVerificationState = "PROCESSING_FAILED",
+                segmentationExecuted = false,
+                backgroundReplacementApplied = false,
+                outputBackgroundPixelChecksPassed = false,
+                detectedFaceCount = detectedFaceCount,
+                detectedFacesNorm = detectedFacesNorm.map { RectF(it) },
+                detectionBitmapWidthPx = detectionBitmapWidthPx,
+                detectionBitmapHeightPx = detectionBitmapHeightPx,
+                detectionRotationDegrees = detectionRotationDegrees,
+                selectedFaceIndex = selectedFaceIndex,
+                appliedCropRectNorm = appliedCropRectNorm?.let { RectF(it) },
+                requiresManualCropConfirmation = true,
+                manualCropConfirmedByUser = false,
+                faceFramingVerified = false,
+                portraitFramingState = portraitFramingState,
+                portraitDiagnosticMessage = failMsg
+            )
         }
 
         // 11. Inspect the ACTUAL saved output file on disk using streaming/bounded reads
@@ -471,7 +591,8 @@ object ImageProcessor {
                     isSignatureOrDocument = isSigOrDoc,
                     backgroundMask = effectiveMaskForSaved,
                     maskConfidencePassed = maskConfidencePassed,
-                    userPreviewAccepted = userPreviewAccepted
+                    userPreviewAccepted = userPreviewAccepted,
+                    bitmapOperator = bitmapOperator
                 )
             } else {
                 BackgroundWhitenessReport(
@@ -669,7 +790,7 @@ object ImageProcessor {
             dpiVerified
 
         val faceFramingVerified = !requiresManualCropConfirmation || manualCropConfirmedByUser
-        val effectiveUserPreviewAccepted = userPreviewAccepted && faceFramingVerified
+        val effectiveUserPreviewAccepted = decodeSucceeded && userPreviewAccepted && faceFramingVerified
 
         if (!portraitDiagnosticMessage.isNullOrBlank()) {
             validationMessages.add(portraitDiagnosticMessage)
@@ -814,8 +935,21 @@ object ImageProcessor {
         isSignatureOrDocument: Boolean = false,
         backgroundMask: BooleanArray? = null,
         maskConfidencePassed: Boolean = true,
-        userPreviewAccepted: Boolean = true
+        userPreviewAccepted: Boolean = true,
+        bitmapOperator: PortraitVisionProcessor.BitmapOperator = PortraitVisionProcessor.activeBitmapOperator
     ): BackgroundWhitenessReport {
+        if (!bitmapOperator.isValid(bitmap)) {
+            return BackgroundWhitenessReport(
+                measuredNearWhite = false,
+                technicalBackgroundCompliant = false,
+                verifiedBackgroundCompliance = false,
+                whitePixelRatio = 0f,
+                exactWhitePixelRatio = 0f,
+                meanLuminance = 0,
+                isMaskVerified = false,
+                verificationState = "INVALID_BITMAP"
+            )
+        }
         val width = bitmap.width
         val height = bitmap.height
         if (width <= 0 || height <= 0) {
@@ -832,7 +966,18 @@ object ImageProcessor {
         }
 
         val pixels = IntArray(width * height)
-        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        if (!bitmapOperator.readPixels(bitmap, pixels, width, height)) {
+            return BackgroundWhitenessReport(
+                measuredNearWhite = false,
+                technicalBackgroundCompliant = false,
+                verifiedBackgroundCompliance = false,
+                whitePixelRatio = 0f,
+                exactWhitePixelRatio = 0f,
+                meanLuminance = 0,
+                isMaskVerified = false,
+                verificationState = "PIXEL_READ_FAILED"
+            )
+        }
 
         val hasExplicitMask = backgroundMask != null &&
             backgroundMask.size == pixels.size &&
@@ -932,13 +1077,21 @@ object ImageProcessor {
      * replaces background pixels outside the head & shoulder silhouette with pure #FFFFFF white,
      * and applies a subtle studio brightness/contrast lift on the subject's face.
      */
-    fun applyAutoWhiteBackgroundAndFaceEnhance(src: Bitmap): Bitmap {
+    fun applyAutoWhiteBackgroundAndFaceEnhance(
+        src: Bitmap,
+        bitmapOperator: PortraitVisionProcessor.BitmapOperator = PortraitVisionProcessor.activeBitmapOperator
+    ): Bitmap {
+        if (!bitmapOperator.isValid(src)) {
+            throw IllegalStateException("Portrait background processing failed: source bitmap is invalid or recycled.")
+        }
         val width = src.width
         val height = src.height
         if (width < 16 || height < 16) return src
 
         val pixels = IntArray(width * height)
-        src.getPixels(pixels, 0, width, 0, 0, width, height)
+        if (!bitmapOperator.readPixels(src, pixels, width, height)) {
+            throw IllegalStateException("Portrait background processing failed: could not read pixels from bitmap.")
+        }
         val output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
 
         // 1. Sample top & upper-side perimeter pixels to learn the wall/background color

@@ -194,14 +194,17 @@ fun PhotoStudioScreen(
     var userPreviewAccepted by remember {
         mutableStateOf(
             (initialProcessedResult?.userPreviewAccepted == true) &&
-                (initialProcessedResult.faceFramingVerified)
+                (initialProcessedResult.faceFramingVerified) &&
+                (initialProcessedResult.status != PreparationStatus.FAILED)
         )
     }
     var cameraGeometryUnavailable by remember { mutableStateOf(false) }
     var showManualFramingCard by remember {
         mutableStateOf(
             initialProcessedResult?.let {
-                it.requiresManualCropConfirmation && !it.manualCropConfirmedByUser
+                it.status != PreparationStatus.FAILED &&
+                    it.requiresManualCropConfirmation &&
+                    !it.manualCropConfirmedByUser
             } ?: false
         )
     }
@@ -210,7 +213,9 @@ fun PhotoStudioScreen(
     LaunchedEffect(processedResult) {
         val res = processedResult
         if (res != null) {
-            if (!res.faceFramingVerified) {
+            if (res.status == PreparationStatus.FAILED) {
+                userPreviewAccepted = false
+            } else if (!res.faceFramingVerified) {
                 userPreviewAccepted = false
                 showManualFramingCard = true
             }
@@ -271,7 +276,7 @@ fun PhotoStudioScreen(
                 null
             }
 
-            processedResult = OneClickPreparationCoordinator.autoPreparePhoto(
+            val res = OneClickPreparationCoordinator.autoPreparePhoto(
                 context = context,
                 input = mediaInput,
                 rule = rule,
@@ -290,13 +295,23 @@ fun PhotoStudioScreen(
                 requiresUserPreviewApproval = true,
                 userPreviewAccepted = false
             )
+            processedResult = res
             isProcessing = false
+            if (res == null || res.status == PreparationStatus.FAILED) {
+                val errMsg = res?.validationMessages?.firstOrNull()
+                    ?: "Photo processing failed. Original photo preserved — please retry or select another image."
+                withContext(Dispatchers.Main) {
+                    runCatching {
+                        Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
         }
     }
 
     val applyManualPortraitFraming: (RectF, Int?) -> Unit = { manualCropRect, chosenFaceIdx ->
         val bmp = sourceBitmap
-        if (bmp != null) {
+        if (bmp != null && !bmp.isRecycled) {
             val w = customWidthPx.toIntOrNull()?.coerceAtLeast(50) ?: 350
             val h = customHeightPx.toIntOrNull()?.coerceAtLeast(50) ?: 450
             userPreviewAccepted = false
@@ -319,7 +334,7 @@ fun PhotoStudioScreen(
                     requiresNameAndDateStrip = addNameDateStrip,
                     colorMode = colorMode
                 )
-                processedResult = OneClickPreparationCoordinator.autoPreparePhoto(
+                val res = OneClickPreparationCoordinator.autoPreparePhoto(
                     context = context,
                     input = currentMediaInput,
                     rule = rule,
@@ -338,13 +353,20 @@ fun PhotoStudioScreen(
                     requiresUserPreviewApproval = true,
                     userPreviewAccepted = false
                 )
+                processedResult = res
                 showManualFramingCard = false
                 isProcessing = false
                 withContext(Dispatchers.Main) {
                     runCatching {
+                        val toastMsg = if (res != null && res.status != PreparationStatus.FAILED) {
+                            "Manual portrait framing applied! Please review and approve the updated preview."
+                        } else {
+                            res?.validationMessages?.firstOrNull()
+                                ?: "Portrait processing failed. Original photo preserved — please retry or select another image."
+                        }
                         Toast.makeText(
                             context,
-                            "Manual portrait framing applied! Please review and approve the updated preview.",
+                            toastMsg,
                             Toast.LENGTH_SHORT
                         ).show()
                     }
@@ -614,13 +636,22 @@ fun PhotoStudioScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (sourceBitmap != null) {
-                        val processedBmp = remember(processedResult?.processedFilePath) {
-                            processedResult?.processedFilePath?.let { File(it) }?.takeIf { it.exists() }?.let {
-                                BitmapFactory.decodeFile(it.absolutePath)
+                    if (sourceBitmap != null && !sourceBitmap!!.isRecycled) {
+                        val processedBmp = remember(processedResult?.processedFilePath, processedResult?.status) {
+                            val path = processedResult?.processedFilePath
+                            if (processedResult?.status != PreparationStatus.FAILED && !path.isNullOrBlank()) {
+                                File(path).takeIf { it.exists() && it.isFile }?.let {
+                                    BitmapFactory.decodeFile(it.absolutePath)
+                                }
+                            } else {
+                                null
                             }
                         }
-                        val displayBmp = if (showOriginalBefore || processedBmp == null) sourceBitmap else processedBmp
+                        val displayBmp = if (showOriginalBefore || processedBmp == null || processedBmp.isRecycled) {
+                            sourceBitmap
+                        } else {
+                            processedBmp
+                        }
 
                         Image(
                             bitmap = displayBmp!!.asImageBitmap(),
@@ -697,6 +728,7 @@ fun PhotoStudioScreen(
                         }
                         val badgeLabel = when {
                             badgeRes == null -> "Original Selected"
+                            badgeRes.status == PreparationStatus.FAILED -> "Processing Failed"
                             badgeRes.isExportReady -> "1-Click Ready"
                             !badgeRes.faceFramingVerified -> "Framing Review Required"
                             !badgeRes.isCompliant -> "Action Needed"
@@ -818,9 +850,17 @@ fun PhotoStudioScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Checkbox(
-                            checked = userPreviewAccepted && res.faceFramingVerified,
+                            checked = userPreviewAccepted && res.faceFramingVerified && res.status != PreparationStatus.FAILED,
                             onCheckedChange = { accepted ->
-                                if (accepted && !res.faceFramingVerified) {
+                                if (accepted && res.status == PreparationStatus.FAILED) {
+                                    userPreviewAccepted = false
+                                    processedResult = OneClickPreparationCoordinator.updateUserPreviewAcceptance(res, false)
+                                    Toast.makeText(
+                                        context,
+                                        "Photo processing failed. Original photo preserved — please retry or select another image.",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else if (accepted && !res.faceFramingVerified) {
                                     userPreviewAccepted = false
                                     showManualFramingCard = true
                                     processedResult = OneClickPreparationCoordinator.updateUserPreviewAcceptance(res, false)

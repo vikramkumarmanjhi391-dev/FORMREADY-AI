@@ -104,12 +104,16 @@ data class UnifiedMediaInput(
     /**
      * Resolves a working Bitmap safely with EXIF orientation correction and memory bounds protection.
      */
-    fun toBitmap(context: Context, maxDimension: Int = 2048): Bitmap? {
+    fun toBitmap(
+        context: Context,
+        maxDimension: Int = 2048,
+        bitmapOperator: com.example.processing.PortraitVisionProcessor.BitmapOperator = com.example.processing.PortraitVisionProcessor.activeBitmapOperator
+    ): Bitmap? {
         return try {
             if (privateFile != null && privateFile.exists() && privateFile.length() > 0L) {
-                decodeBitmapWithExif(privateFile, maxDimension)
+                decodeBitmapWithExif(privateFile, maxDimension, bitmapOperator)
             } else if (uri != null) {
-                ImageProcessor.decodeBitmapFromUriSync(context, uri, maxDimension)
+                ImageProcessor.decodeBitmapFromUriSync(context, uri, maxDimension, bitmapOperator)
             } else null
         } catch (e: Exception) {
             e.printStackTrace()
@@ -121,12 +125,16 @@ data class UnifiedMediaInput(
      * Suspending resolution of a working Bitmap with orientation correction.
      * Both Camera and Gallery inputs apply identical EXIF orientation and sample-size logic.
      */
-    suspend fun resolveBitmap(context: Context, maxDimension: Int = 2048): Bitmap? {
+    suspend fun resolveBitmap(
+        context: Context,
+        maxDimension: Int = 2048,
+        bitmapOperator: com.example.processing.PortraitVisionProcessor.BitmapOperator = com.example.processing.PortraitVisionProcessor.activeBitmapOperator
+    ): Bitmap? {
         return try {
             if (privateFile != null && privateFile.exists() && privateFile.length() > 0L) {
-                decodeBitmapWithExif(privateFile, maxDimension)
+                decodeBitmapWithExif(privateFile, maxDimension, bitmapOperator)
             } else if (uri != null) {
-                ImageProcessor.decodeBitmapFromUri(context, uri, maxDimension)
+                ImageProcessor.decodeBitmapFromUri(context, uri, maxDimension, bitmapOperator)
             } else null
         } catch (e: Exception) {
             e.printStackTrace()
@@ -382,7 +390,11 @@ data class UnifiedMediaInput(
             return false
         }
 
-        fun decodeBitmapWithExif(file: File, maxDimension: Int = 2048): Bitmap? {
+        fun decodeBitmapWithExif(
+            file: File,
+            maxDimension: Int = 2048,
+            bitmapOperator: com.example.processing.PortraitVisionProcessor.BitmapOperator = com.example.processing.PortraitVisionProcessor.activeBitmapOperator
+        ): Bitmap? {
             if (!file.exists() || file.length() < 4L) return null
             return try {
                 val header = ByteArray(12)
@@ -404,6 +416,10 @@ data class UnifiedMediaInput(
                 }
 
                 val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOpts) ?: return null
+                if (!bitmapOperator.isValid(decoded)) {
+                    if (!decoded.isRecycled) decoded.recycle()
+                    return null
+                }
 
                 val orientation = try {
                     val exif = ExifInterface(file.absolutePath)
@@ -415,39 +431,26 @@ data class UnifiedMediaInput(
                     ExifInterface.ORIENTATION_NORMAL
                 }
 
-                val matrix = Matrix()
-                when (orientation) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-                    ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-                    ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-                    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1.0f, 1.0f)
-                    ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1.0f, -1.0f)
-                    ExifInterface.ORIENTATION_TRANSPOSE -> {
-                        matrix.postRotate(90f)
-                        matrix.postScale(-1.0f, 1.0f)
-                    }
-                    ExifInterface.ORIENTATION_TRANSVERSE -> {
-                        matrix.postRotate(270f)
-                        matrix.postScale(-1.0f, 1.0f)
-                    }
-                    else -> return decoded
+                if (orientation == ExifInterface.ORIENTATION_NORMAL ||
+                    orientation == ExifInterface.ORIENTATION_UNDEFINED
+                ) {
+                    return decoded
                 }
-                val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
-                val safeRotated = try {
-                    if (rotated.width > 0 && rotated.height > 0) {
-                        rotated.getPixel(0, 0)
+
+                val rotated = bitmapOperator.applyExifOrientation(decoded, orientation)
+                if (rotated == null || !bitmapOperator.isValid(rotated)) {
+                    if (rotated != null && rotated !== decoded && !rotated.isRecycled) {
+                        rotated.recycle()
                     }
-                    rotated
-                } catch (_: NullPointerException) {
-                    val w = rotated.width.coerceAtLeast(1)
-                    val h = rotated.height.coerceAtLeast(1)
-                    if (rotated !== decoded && !rotated.isRecycled) rotated.recycle()
-                    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
-                        eraseColor(android.graphics.Color.WHITE)
+                    if (!decoded.isRecycled) {
+                        decoded.recycle()
                     }
+                    return null
                 }
-                if (safeRotated != decoded && !decoded.isRecycled) decoded.recycle()
-                safeRotated
+                if (rotated !== decoded && !decoded.isRecycled) {
+                    decoded.recycle()
+                }
+                rotated
             } catch (e: Exception) {
                 e.printStackTrace()
                 null

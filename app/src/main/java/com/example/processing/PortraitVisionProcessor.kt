@@ -103,6 +103,201 @@ object PortraitVisionProcessor {
         override fun close()
     }
 
+    /**
+     * Injectable bitmap validation, pixel-access, and orientation/rotation abstraction.
+     *
+     * Guarantees:
+     * - Checks bitmap validity (`bitmap != null && !bitmap.isRecycled && width > 0 && height > 0`)
+     *   without calling `getPixel()` as a validity probe.
+     * - Never catches `NullPointerException` or any other exception to synthesize a white bitmap
+     *   or fill pixel arrays with `Color.WHITE`.
+     * - Returns `false` / `null` when pixel reading or rotation genuinely fails so callers can
+     *   halt processing safely while preserving the original input bitmap.
+     */
+    interface BitmapOperator {
+        fun isValid(bitmap: Bitmap?): Boolean {
+            return bitmap != null && !bitmap.isRecycled && bitmap.width > 0 && bitmap.height > 0
+        }
+
+        fun readPixels(bitmap: Bitmap, outPixels: IntArray, width: Int, height: Int): Boolean
+
+        fun rotateBitmap(src: Bitmap, degrees: Float): Bitmap?
+
+        fun applyExifOrientation(src: Bitmap, orientation: Int): Bitmap?
+    }
+
+    object DefaultBitmapOperator : BitmapOperator {
+        override fun readPixels(bitmap: Bitmap, outPixels: IntArray, width: Int, height: Int): Boolean {
+            if (!isValid(bitmap)) return false
+            if (width <= 0 || height <= 0 || width > bitmap.width || height > bitmap.height) return false
+            val requiredSize = width.toLong() * height.toLong()
+            if (requiredSize <= 0L || requiredSize > outPixels.size.toLong()) return false
+            return try {
+                bitmap.getPixels(outPixels, 0, width, 0, 0, width, height)
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        override fun applyExifOrientation(src: Bitmap, orientation: Int): Bitmap? {
+            if (!isValid(src)) return null
+            if (orientation == android.media.ExifInterface.ORIENTATION_NORMAL ||
+                orientation == android.media.ExifInterface.ORIENTATION_UNDEFINED
+            ) {
+                return src
+            }
+
+            val srcW = src.width
+            val srcH = src.height
+            val srcPixels = IntArray(srcW * srcH)
+            if (!readPixels(src, srcPixels, srcW, srcH)) {
+                return null
+            }
+
+            val swapDims = orientation == android.media.ExifInterface.ORIENTATION_ROTATE_90 ||
+                orientation == android.media.ExifInterface.ORIENTATION_ROTATE_270 ||
+                orientation == android.media.ExifInterface.ORIENTATION_TRANSPOSE ||
+                orientation == android.media.ExifInterface.ORIENTATION_TRANSVERSE
+
+            val dstW = if (swapDims) srcH else srcW
+            val dstH = if (swapDims) srcW else srcH
+            val dstPixels = IntArray(dstW * dstH)
+
+            when (orientation) {
+                android.media.ExifInterface.ORIENTATION_ROTATE_90 -> {
+                    for (y in 0 until srcH) {
+                        val srcRow = y * srcW
+                        val dstCol = dstW - 1 - y
+                        for (x in 0 until srcW) {
+                            dstPixels[x * dstW + dstCol] = srcPixels[srcRow + x]
+                        }
+                    }
+                }
+                android.media.ExifInterface.ORIENTATION_ROTATE_180 -> {
+                    for (y in 0 until srcH) {
+                        val srcRow = y * srcW
+                        val dstRow = (dstH - 1 - y) * dstW
+                        for (x in 0 until srcW) {
+                            dstPixels[dstRow + (dstW - 1 - x)] = srcPixels[srcRow + x]
+                        }
+                    }
+                }
+                android.media.ExifInterface.ORIENTATION_ROTATE_270 -> {
+                    for (y in 0 until srcH) {
+                        val srcRow = y * srcW
+                        for (x in 0 until srcW) {
+                            dstPixels[(dstH - 1 - x) * dstW + y] = srcPixels[srcRow + x]
+                        }
+                    }
+                }
+                android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> {
+                    for (y in 0 until srcH) {
+                        val row = y * srcW
+                        for (x in 0 until srcW) {
+                            dstPixels[row + (dstW - 1 - x)] = srcPixels[row + x]
+                        }
+                    }
+                }
+                android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                    for (y in 0 until srcH) {
+                        val srcRow = y * srcW
+                        val dstRow = (dstH - 1 - y) * dstW
+                        for (x in 0 until srcW) {
+                            dstPixels[dstRow + x] = srcPixels[srcRow + x]
+                        }
+                    }
+                }
+                android.media.ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    for (y in 0 until srcH) {
+                        val srcRow = y * srcW
+                        for (x in 0 until srcW) {
+                            dstPixels[x * dstW + y] = srcPixels[srcRow + x]
+                        }
+                    }
+                }
+                android.media.ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    for (y in 0 until srcH) {
+                        val srcRow = y * srcW
+                        val dstCol = dstW - 1 - y
+                        for (x in 0 until srcW) {
+                            dstPixels[(dstH - 1 - x) * dstW + dstCol] = srcPixels[srcRow + x]
+                        }
+                    }
+                }
+                else -> return src
+            }
+
+            return try {
+                val outConfig = src.config ?: Bitmap.Config.ARGB_8888
+                val rotated = Bitmap.createBitmap(dstW, dstH, outConfig)
+                rotated.setPixels(dstPixels, 0, dstW, 0, 0, dstW, dstH)
+                rotated
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        override fun rotateBitmap(src: Bitmap, degrees: Float): Bitmap? {
+            if (!isValid(src)) return null
+            val normDeg = ((degrees % 360f) + 360f) % 360f
+            if (abs(normDeg) < 1e-3f || abs(normDeg - 360f) < 1e-3f) return src
+            if (abs(normDeg - 90f) < 1e-3f) {
+                return applyExifOrientation(src, android.media.ExifInterface.ORIENTATION_ROTATE_90)
+            }
+            if (abs(normDeg - 180f) < 1e-3f) {
+                return applyExifOrientation(src, android.media.ExifInterface.ORIENTATION_ROTATE_180)
+            }
+            if (abs(normDeg - 270f) < 1e-3f) {
+                return applyExifOrientation(src, android.media.ExifInterface.ORIENTATION_ROTATE_270)
+            }
+
+            val srcW = src.width
+            val srcH = src.height
+            val srcPixels = IntArray(srcW * srcH)
+            if (!readPixels(src, srcPixels, srcW, srcH)) {
+                return null
+            }
+
+            return try {
+                val rad = Math.toRadians(normDeg.toDouble())
+                val cosA = kotlin.math.cos(rad)
+                val sinA = kotlin.math.sin(rad)
+                val dstW = (abs(srcW * cosA) + abs(srcH * sinA)).roundToInt().coerceAtLeast(1)
+                val dstH = (abs(srcW * sinA) + abs(srcH * cosA)).roundToInt().coerceAtLeast(1)
+
+                val srcCx = (srcW - 1) * 0.5
+                val srcCy = (srcH - 1) * 0.5
+                val dstCx = (dstW - 1) * 0.5
+                val dstCy = (dstH - 1) * 0.5
+
+                val dstPixels = IntArray(dstW * dstH)
+                for (dy in 0 until dstH) {
+                    val relY = dy - dstCy
+                    val rowOffset = dy * dstW
+                    for (dx in 0 until dstW) {
+                        val relX = dx - dstCx
+                        val sx = (relX * cosA + relY * sinA + srcCx).roundToInt().coerceIn(0, srcW - 1)
+                        val sy = (-relX * sinA + relY * cosA + srcCy).roundToInt().coerceIn(0, srcH - 1)
+                        dstPixels[rowOffset + dx] = srcPixels[sy * srcW + sx]
+                    }
+                }
+
+                val outConfig = src.config ?: Bitmap.Config.ARGB_8888
+                val rotated = Bitmap.createBitmap(dstW, dstH, outConfig)
+                rotated.setPixels(dstPixels, 0, dstW, 0, 0, dstW, dstH)
+                rotated
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        private const val ORIENTATION_ROTATION_270_COMPAT = 8
+    }
+
+    @Volatile
+    var activeBitmapOperator: BitmapOperator = DefaultBitmapOperator
+
     private val faceDetectorMutex = Mutex()
     private var cachedFaceDetector: ManagedFaceDetectorClient? = null
     private var faceDetectorFirstInferenceDone = false
@@ -336,7 +531,9 @@ object PortraitVisionProcessor {
             requiresManualCropConfirmation -> PortraitFramingState.LOW_CONFIDENCE_FRAMING
             detectedFaceCount == 1 -> PortraitFramingState.VERIFIED_SINGLE_FACE
             else -> PortraitFramingState.NOT_APPLICABLE
-        }
+        },
+        val processingFailed: Boolean = false,
+        val failureMessage: String? = null
     ) {
         val preparedBitmap: Bitmap
             get() = croppedPortraitBitmap
@@ -584,15 +781,27 @@ object PortraitVisionProcessor {
      * when `applyWhiteBackground == true`.
      *
      * Never modifies core facial/subject pixels (`confidence >= 0.80f`).
+     * Never fills pixels with `Color.WHITE` if reading pixels from [sourceBitmap] fails;
+     * instead returns `null` so the caller stops processing safely and preserves the original image.
      */
     fun applySegmentationAndEvaluateConfidence(
         sourceBitmap: Bitmap,
         mask: SegmentationConfidenceMask,
-        applyWhiteBackground: Boolean
-    ): PortraitSegmentationOutcome {
+        applyWhiteBackground: Boolean,
+        bitmapOperator: BitmapOperator = activeBitmapOperator
+    ): PortraitSegmentationOutcome? {
+        if (!bitmapOperator.isValid(sourceBitmap)) {
+            return null
+        }
         val width = sourceBitmap.width
         val height = sourceBitmap.height
-        val totalPixels = (width * height).coerceAtLeast(1)
+        val totalPixels = width * height
+        if (totalPixels <= 0) {
+            return null
+        }
+        if (mask.width <= 0 || mask.height <= 0 || mask.confidences.size < mask.width * mask.height) {
+            return null
+        }
 
         val alignedMask = if (mask.width == width && mask.height == height) {
             mask.confidences
@@ -601,10 +810,8 @@ object PortraitVisionProcessor {
         }
 
         val pixels = IntArray(totalPixels)
-        try {
-            sourceBitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-        } catch (_: NullPointerException) {
-            pixels.fill(Color.WHITE)
+        if (!bitmapOperator.readPixels(sourceBitmap, pixels, width, height)) {
+            return null
         }
 
         val backgroundMask = BooleanArray(totalPixels)
@@ -665,8 +872,12 @@ object PortraitVisionProcessor {
             edgeUncertaintyRatio <= MAX_ACCEPTABLE_EDGE_UNCERTAINTY_RATIO
 
         val outputBitmap = if (applyWhiteBackground) {
-            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
-                setPixels(pixels, 0, width, 0, 0, width, height)
+            try {
+                Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+                    setPixels(pixels, 0, width, 0, 0, width, height)
+                }
+            } catch (_: Throwable) {
+                return null
             }
         } else {
             sourceBitmap
@@ -691,6 +902,45 @@ object PortraitVisionProcessor {
         val maskConfidencePassed: Boolean
     )
 
+    private fun buildFailedPortraitAnalysis(
+        sourceBitmap: Bitmap,
+        framingProfile: PortraitFramingProfile,
+        failureMessage: String,
+        detectedFaces: List<DetectedFaceInfo> = emptyList(),
+        detectionWidthPx: Int = 0,
+        detectionHeightPx: Int = 0,
+        appliedRotationDegrees: Float = 0f,
+        selectedFaceIndex: Int? = null
+    ): PortraitPreparationAnalysis {
+        return PortraitPreparationAnalysis(
+            croppedPortraitBitmap = sourceBitmap,
+            computedCropRectNorm = RectF(0f, 0f, 1f, 1f),
+            detectedFaceCount = detectedFaces.size,
+            primaryFace = null,
+            requiresManualCropConfirmation = true,
+            segmentationExecuted = false,
+            backgroundReplacementApplied = false,
+            maskConfidencePassed = false,
+            subjectMaskConfidence = 0f,
+            edgeUncertaintyRatio = 1f,
+            foregroundAreaRatio = 0f,
+            backgroundMask = null,
+            framingProfile = framingProfile,
+            diagnosticMessage = failureMessage,
+            detectedFaces = detectedFaces,
+            detectionBitmapWidthPx = detectionWidthPx,
+            detectionBitmapHeightPx = detectionHeightPx,
+            detectionRotationDegrees = appliedRotationDegrees,
+            selectedFaceIndex = selectedFaceIndex,
+            manualCropConfirmedByUser = false,
+            framingConfidencePassed = false,
+            faceFramingVerified = false,
+            portraitFramingState = PortraitFramingState.LOW_CONFIDENCE_FRAMING,
+            processingFailed = true,
+            failureMessage = failureMessage
+        )
+    }
+
     /**
      * Full on-device portrait analysis and segmentation pipeline.
      *
@@ -700,6 +950,9 @@ object PortraitVisionProcessor {
      *    and requires explicit user face selection or manual framing confirmation.
      * C. One face detected with insufficient framing or segmentation confidence -> requires manual review/confirmation.
      * D. One face detected with reliable framing and segmentation -> proceeds automatically.
+     *
+     * Also enforces safe bitmap error handling: never synthesizes a white bitmap when rotation or
+     * pixel reading fails, never recycles [sourceBitmap], and marks [PortraitPreparationAnalysis.processingFailed] = true.
      */
     suspend fun analyzeAndPreparePortrait(
         sourceBitmap: Bitmap,
@@ -709,8 +962,18 @@ object PortraitVisionProcessor {
         selectedFaceIndex: Int? = null,
         manualCropConfirmedByUser: Boolean = false,
         faceEngine: FaceDetectionEngine = activeFaceDetectionEngine,
-        segmentationEngine: SelfieSegmentationEngine = activeSelfieSegmentationEngine
+        segmentationEngine: SelfieSegmentationEngine = activeSelfieSegmentationEngine,
+        bitmapOperator: BitmapOperator = activeBitmapOperator
     ): PortraitPreparationAnalysis {
+        val framingProfile = PortraitFramingProfile.fromRule(rule)
+        if (!bitmapOperator.isValid(sourceBitmap)) {
+            return buildFailedPortraitAnalysis(
+                sourceBitmap = sourceBitmap,
+                framingProfile = framingProfile,
+                failureMessage = "Portrait processing failed: Source photo bitmap is invalid or recycled. Please retry or select another image."
+            )
+        }
+
         val targetRatio = when {
             rule.exactWidthPx != null && rule.exactHeightPx != null && rule.exactHeightPx > 0 ->
                 rule.exactWidthPx.toFloat() / rule.exactHeightPx.toFloat()
@@ -720,7 +983,6 @@ object PortraitVisionProcessor {
                 rule.physicalWidthMm / rule.physicalHeightMm
             else -> 3.5f / 4.5f
         }
-        val framingProfile = PortraitFramingProfile.fromRule(rule)
 
         var workingBitmap = sourceBitmap
         var appliedRotationDegrees = 0f
@@ -728,7 +990,19 @@ object PortraitVisionProcessor {
 
         if (faces.isEmpty() && min(sourceBitmap.width, sourceBitmap.height) >= 120) {
             for (angle in listOf(90f, 270f)) {
-                val rotated = rotateBitmap(sourceBitmap, angle)
+                val rotated = rotateBitmap(sourceBitmap, angle, bitmapOperator)
+                if (rotated == null || !bitmapOperator.isValid(rotated)) {
+                    if (workingBitmap !== sourceBitmap && !workingBitmap.isRecycled) {
+                        workingBitmap.recycle()
+                    }
+                    return buildFailedPortraitAnalysis(
+                        sourceBitmap = sourceBitmap,
+                        framingProfile = framingProfile,
+                        failureMessage = "Portrait rotation failed during orientation check (${angle.toInt()}°). Original photo preserved — please retry or select another image.",
+                        detectionWidthPx = sourceBitmap.width,
+                        detectionHeightPx = sourceBitmap.height
+                    )
+                }
                 val rotatedFaces = faceEngine.detectFaces(rotated)
                 if (rotatedFaces.isNotEmpty()) {
                     if (workingBitmap !== sourceBitmap && !workingBitmap.isRecycled) {
@@ -763,7 +1037,22 @@ object PortraitVisionProcessor {
         }
 
         if (chosenFace != null && faces.size == 1 && abs(chosenFace.eulerZDegrees) in 2.5f..18f && manualCropRectNorm == null) {
-            val leveled = rotateBitmap(workingBitmap, -chosenFace.eulerZDegrees)
+            val leveled = rotateBitmap(workingBitmap, -chosenFace.eulerZDegrees, bitmapOperator)
+            if (leveled == null || !bitmapOperator.isValid(leveled)) {
+                if (workingBitmap !== sourceBitmap && !workingBitmap.isRecycled) {
+                    workingBitmap.recycle()
+                }
+                return buildFailedPortraitAnalysis(
+                    sourceBitmap = sourceBitmap,
+                    framingProfile = framingProfile,
+                    failureMessage = "Portrait rotation failed during head-tilt leveling. Original photo preserved — please retry or select another image.",
+                    detectedFaces = faces,
+                    detectionWidthPx = detectionWidthPx,
+                    detectionHeightPx = detectionHeightPx,
+                    appliedRotationDegrees = appliedRotationDegrees,
+                    selectedFaceIndex = validSelectedFaceIdx
+                )
+            }
             if (workingBitmap !== sourceBitmap && workingBitmap !== leveled && !workingBitmap.isRecycled) {
                 workingBitmap.recycle()
             }
@@ -783,9 +1072,28 @@ object PortraitVisionProcessor {
             else -> computeCenteredAspectCropRect(workingBitmap.width, workingBitmap.height, targetRatio)
         }
 
-        val cropped = ImageProcessor.cropBitmap(workingBitmap, cropRectNorm)
+        val cropped = try {
+            ImageProcessor.cropBitmap(workingBitmap, cropRectNorm, bitmapOperator)
+        } catch (_: Throwable) {
+            null
+        }
         if (workingBitmap !== sourceBitmap && workingBitmap !== cropped && !workingBitmap.isRecycled) {
             workingBitmap.recycle()
+        }
+        if (cropped == null || !bitmapOperator.isValid(cropped)) {
+            if (cropped != null && cropped !== sourceBitmap && !cropped.isRecycled) {
+                cropped.recycle()
+            }
+            return buildFailedPortraitAnalysis(
+                sourceBitmap = sourceBitmap,
+                framingProfile = framingProfile,
+                failureMessage = "Portrait crop failed: could not crop source bitmap safely. Original photo preserved — please retry or select another image.",
+                detectedFaces = faces,
+                detectionWidthPx = detectionWidthPx,
+                detectionHeightPx = detectionHeightPx,
+                appliedRotationDegrees = appliedRotationDegrees,
+                selectedFaceIndex = validSelectedFaceIdx
+            )
         }
 
         val shouldRunSegmentation = applyWhiteBackground || rule.requiresWhiteBackground
@@ -847,8 +1155,24 @@ object PortraitVisionProcessor {
         val segOutcome = applySegmentationAndEvaluateConfidence(
             sourceBitmap = cropped,
             mask = rawMask,
-            applyWhiteBackground = applyWhiteBackground
+            applyWhiteBackground = applyWhiteBackground,
+            bitmapOperator = bitmapOperator
         )
+        if (segOutcome == null) {
+            if (cropped !== sourceBitmap && !cropped.isRecycled) {
+                cropped.recycle()
+            }
+            return buildFailedPortraitAnalysis(
+                sourceBitmap = sourceBitmap,
+                framingProfile = framingProfile,
+                failureMessage = "Portrait segmentation pixel read failed: could not read image pixels safely. Original photo preserved — please retry or select another image.",
+                detectedFaces = faces,
+                detectionWidthPx = detectionWidthPx,
+                detectionHeightPx = detectionHeightPx,
+                appliedRotationDegrees = appliedRotationDegrees,
+                selectedFaceIndex = validSelectedFaceIdx
+            )
+        }
         if (segOutcome.outputBitmap !== cropped && segOutcome.outputBitmap !== sourceBitmap && !cropped.isRecycled) {
             cropped.recycle()
         }
@@ -958,22 +1282,17 @@ object PortraitVisionProcessor {
         }
     }
 
-    private fun rotateBitmap(src: Bitmap, degrees: Float): Bitmap {
-        val matrix = Matrix().apply { postRotate(degrees) }
-        val rotated = Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
-        return try {
-            if (rotated.width > 0 && rotated.height > 0) {
-                rotated.getPixel(0, 0)
-            }
-            rotated
-        } catch (_: NullPointerException) {
-            val w = rotated.width.coerceAtLeast(1)
-            val h = rotated.height.coerceAtLeast(1)
-            if (rotated !== src && !rotated.isRecycled) rotated.recycle()
-            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
-                eraseColor(Color.WHITE)
-            }
-        }
+    /**
+     * Rotates [src] by [degrees] clockwise using [bitmapOperator].
+     * Never uses `getPixel(0, 0)` as a probe and never creates a synthetic white bitmap on failure.
+     * Returns `null` if [src] is invalid/recycled or if rotation fails.
+     */
+    fun rotateBitmap(
+        src: Bitmap,
+        degrees: Float,
+        bitmapOperator: BitmapOperator = activeBitmapOperator
+    ): Bitmap? {
+        return bitmapOperator.rotateBitmap(src, degrees)
     }
 
     private suspend fun <T> Task<T>.awaitTask(): T = suspendCancellableCoroutine { cont ->

@@ -30,22 +30,25 @@ object OneClickPreparationCoordinator {
         result: ProcessedFileResult,
         userPreviewAccepted: Boolean
     ): ProcessedFileResult {
+        val isProcessingFailed = result.status == PreparationStatus.FAILED
         val requiresApproval = result.requiresUserPreviewApproval
-        val faceFramingVerified = !result.requiresManualCropConfirmation || result.manualCropConfirmedByUser
-        // Ordinary preview acceptance cannot bypass an unresolved manual face/framing requirement
-        val effectiveAccepted = userPreviewAccepted && faceFramingVerified
+        val faceFramingVerified = !isProcessingFailed && (!result.requiresManualCropConfirmation || result.manualCropConfirmedByUser)
+        // Ordinary preview acceptance cannot bypass an unresolved manual face/framing requirement or a processing failure
+        val effectiveAccepted = !isProcessingFailed && userPreviewAccepted && faceFramingVerified
         val approvalStatus = when {
+            isProcessingFailed -> PreviewApprovalStatus.PENDING_USER_APPROVAL
             !requiresApproval -> PreviewApprovalStatus.NOT_REQUIRED
             effectiveAccepted -> PreviewApprovalStatus.APPROVED_BY_USER
             else -> PreviewApprovalStatus.PENDING_USER_APPROVAL
         }
         val isExportReady =
+            !isProcessingFailed &&
             result.isCompliant &&
             (!result.requiresWhiteBackground || result.technicalBackgroundCompliant) &&
             faceFramingVerified &&
             (!requiresApproval || effectiveAccepted)
         val updatedStatus = when {
-            !result.isCompliant -> result.status
+            !result.isCompliant || isProcessingFailed -> result.status
             !faceFramingVerified -> PreparationStatus.FACE_FRAMING_CONFIRMATION_REQUIRED
             requiresApproval && !effectiveAccepted -> PreparationStatus.PENDING_PREVIEW_APPROVAL
             else -> PreparationStatus.SUCCESS_PREPARED
@@ -55,7 +58,7 @@ object OneClickPreparationCoordinator {
                 it.startsWith("Preview Approved:") ||
                 it.startsWith("Manual Framing Required:")
         }.toMutableList()
-        if (result.isCompliant) {
+        if (result.isCompliant && !isProcessingFailed) {
             if (!faceFramingVerified) {
                 filteredMessages.add("Manual Framing Required: Please select the intended person or confirm manual portrait framing before approving export.")
             } else if (requiresApproval) {
@@ -67,7 +70,7 @@ object OneClickPreparationCoordinator {
             }
         }
         @Suppress("DEPRECATION")
-        val legacyVerifiedBg = result.technicalBackgroundCompliant && (!requiresApproval || effectiveAccepted)
+        val legacyVerifiedBg = !isProcessingFailed && result.technicalBackgroundCompliant && (!requiresApproval || effectiveAccepted)
         return result.copy(
             userPreviewAccepted = effectiveAccepted,
             faceFramingVerified = faceFramingVerified,
@@ -111,13 +114,61 @@ object OneClickPreparationCoordinator {
         requiresUserPreviewApproval: Boolean = true,
         userPreviewAccepted: Boolean = false,
         faceEngine: PortraitVisionProcessor.FaceDetectionEngine = PortraitVisionProcessor.activeFaceDetectionEngine,
-        segmentationEngine: PortraitVisionProcessor.SelfieSegmentationEngine = PortraitVisionProcessor.activeSelfieSegmentationEngine
+        segmentationEngine: PortraitVisionProcessor.SelfieSegmentationEngine = PortraitVisionProcessor.activeSelfieSegmentationEngine,
+        bitmapOperator: PortraitVisionProcessor.BitmapOperator = PortraitVisionProcessor.activeBitmapOperator
     ): ProcessedFileResult? {
-        val bitmap = preDecodedBitmap ?: input?.resolveBitmap(context) ?: return null
+        val bitmap = preDecodedBitmap ?: input?.resolveBitmap(context, bitmapOperator = bitmapOperator) ?: return null
 
         val w = customWidthPx ?: rule.exactWidthPx ?: 350
         val h = customHeightPx ?: rule.exactHeightPx ?: 450
         val targetKb = customTargetKb ?: rule.maxKb
+        val effectiveDpi = customDpi ?: rule.dpi ?: 0
+        val targetFormat = if (rule.allowedFormats.contains(FileFormat.JPG) || rule.allowedFormats.contains(FileFormat.JPEG)) {
+            FileFormat.JPG
+        } else {
+            rule.allowedFormats.firstOrNull() ?: FileFormat.JPG
+        }
+        val requiresWhiteBg = rule.requiresWhiteBackground || removeBackgroundToWhite
+
+        if (!bitmapOperator.isValid(bitmap)) {
+            val failMsg = "Portrait processing failed: Source photo bitmap is invalid or recycled. Original photo preserved — please retry or select another image."
+            return ProcessedFileResult(
+                ruleId = rule.id,
+                documentType = rule.documentType,
+                originalFileName = "input_${rule.documentType.name.lowercase()}.${targetFormat.extension}",
+                processedFilePath = "",
+                fileFormat = targetFormat,
+                fileSizeBytes = 0L,
+                fileSizeKb = 0.0,
+                widthPx = 0,
+                heightPx = 0,
+                isCompliant = false,
+                validationMessages = listOf(failMsg),
+                status = PreparationStatus.FAILED,
+                dpi = effectiveDpi,
+                hasWhiteBackground = false,
+                measuredNearWhite = false,
+                verifiedBackgroundCompliance = false,
+                technicalBackgroundCompliant = false,
+                isExportReady = false,
+                approvalStatus = PreviewApprovalStatus.PENDING_USER_APPROVAL,
+                requiresWhiteBackground = requiresWhiteBg,
+                segmentationExecuted = false,
+                backgroundReplacementApplied = false,
+                outputBackgroundPixelChecksPassed = false,
+                subjectMaskConfidence = 0f,
+                edgeUncertaintyRatio = 1f,
+                requiresUserPreviewApproval = requiresUserPreviewApproval,
+                userPreviewAccepted = false,
+                backgroundVerificationState = "UNVERIFIED",
+                requiresManualCropConfirmation = true,
+                manualCropConfirmedByUser = false,
+                faceFramingVerified = false,
+                portraitFramingState = com.example.data.model.PortraitFramingState.NO_FACE_DETECTED,
+                portraitDiagnosticMessage = failMsg
+            )
+        }
+
         val effectiveCropRectNorm = cropRectNorm ?: input?.mappedSensorCropRectNorm
 
         val visionResult = PortraitVisionProcessor.analyzeAndPreparePortrait(
@@ -128,8 +179,61 @@ object OneClickPreparationCoordinator {
             selectedFaceIndex = selectedFaceIndex,
             manualCropConfirmedByUser = manualCropConfirmedByUser,
             faceEngine = faceEngine,
-            segmentationEngine = segmentationEngine
+            segmentationEngine = segmentationEngine,
+            bitmapOperator = bitmapOperator
         )
+
+        if (visionResult.processingFailed) {
+            if (visionResult.preparedBitmap !== bitmap &&
+                visionResult.preparedBitmap !== preDecodedBitmap &&
+                !visionResult.preparedBitmap.isRecycled
+            ) {
+                visionResult.preparedBitmap.recycle()
+            }
+            val failMsg = visionResult.failureMessage ?: visionResult.diagnosticMessage
+            return ProcessedFileResult(
+                ruleId = rule.id,
+                documentType = rule.documentType,
+                originalFileName = "input_${rule.documentType.name.lowercase()}.${targetFormat.extension}",
+                processedFilePath = "",
+                fileFormat = targetFormat,
+                fileSizeBytes = 0L,
+                fileSizeKb = 0.0,
+                widthPx = 0,
+                heightPx = 0,
+                isCompliant = false,
+                validationMessages = listOf(failMsg),
+                status = PreparationStatus.FAILED,
+                dpi = effectiveDpi,
+                hasWhiteBackground = false,
+                measuredNearWhite = false,
+                verifiedBackgroundCompliance = false,
+                technicalBackgroundCompliant = false,
+                isExportReady = false,
+                approvalStatus = PreviewApprovalStatus.PENDING_USER_APPROVAL,
+                requiresWhiteBackground = requiresWhiteBg,
+                segmentationExecuted = visionResult.segmentationExecuted,
+                backgroundReplacementApplied = false,
+                outputBackgroundPixelChecksPassed = false,
+                subjectMaskConfidence = visionResult.subjectMaskConfidence,
+                edgeUncertaintyRatio = visionResult.edgeUncertaintyRatio,
+                requiresUserPreviewApproval = requiresUserPreviewApproval,
+                userPreviewAccepted = false,
+                backgroundVerificationState = "UNVERIFIED",
+                detectedFaceCount = visionResult.detectedFaceCount,
+                detectedFacesNorm = visionResult.detectedFaces.map { RectF(it.boundingBoxNorm) },
+                detectionBitmapWidthPx = visionResult.detectionBitmapWidthPx,
+                detectionBitmapHeightPx = visionResult.detectionBitmapHeightPx,
+                detectionRotationDegrees = visionResult.detectionRotationDegrees,
+                selectedFaceIndex = visionResult.selectedFaceIndex,
+                appliedCropRectNorm = RectF(visionResult.computedCropRectNorm),
+                requiresManualCropConfirmation = true,
+                manualCropConfirmedByUser = false,
+                faceFramingVerified = false,
+                portraitFramingState = visionResult.portraitFramingState,
+                portraitDiagnosticMessage = failMsg
+            )
+        }
 
         val hasVisionSegmentation = visionResult.segmentationExecuted && visionResult.backgroundMask != null
         val faceFramingVerified = !visionResult.requiresManualCropConfirmation || visionResult.manualCropConfirmedByUser
@@ -170,7 +274,8 @@ object OneClickPreparationCoordinator {
                 requiresManualCropConfirmation = visionResult.requiresManualCropConfirmation,
                 manualCropConfirmedByUser = visionResult.manualCropConfirmedByUser,
                 portraitFramingState = visionResult.portraitFramingState,
-                portraitDiagnosticMessage = visionResult.diagnosticMessage
+                portraitDiagnosticMessage = visionResult.diagnosticMessage,
+                bitmapOperator = bitmapOperator
             )
         } finally {
             if (visionResult.preparedBitmap !== bitmap &&
@@ -199,7 +304,8 @@ object OneClickPreparationCoordinator {
         manualCropConfirmedByUser: Boolean = false,
         removeBackgroundToWhite: Boolean = false,
         requiresUserPreviewApproval: Boolean = true,
-        userPreviewAccepted: Boolean = false
+        userPreviewAccepted: Boolean = false,
+        bitmapOperator: PortraitVisionProcessor.BitmapOperator = PortraitVisionProcessor.activeBitmapOperator
     ): Result<ProcessedFileResult> {
         val result = autoPreparePhoto(
             context = context,
@@ -215,12 +321,14 @@ object OneClickPreparationCoordinator {
             removeBackgroundToWhite = removeBackgroundToWhite,
             customDpi = customDpi,
             requiresUserPreviewApproval = requiresUserPreviewApproval,
-            userPreviewAccepted = userPreviewAccepted
+            userPreviewAccepted = userPreviewAccepted,
+            bitmapOperator = bitmapOperator
         )
-        return if (result != null) {
+        return if (result != null && result.status != PreparationStatus.FAILED) {
             Result.success(result)
         } else {
-            Result.failure(IllegalStateException("Failed to process photo from media input"))
+            val errorMsg = result?.validationMessages?.firstOrNull() ?: "Failed to process photo from media input"
+            Result.failure(IllegalStateException(errorMsg))
         }
     }
 
